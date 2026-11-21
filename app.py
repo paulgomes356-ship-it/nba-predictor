@@ -307,7 +307,8 @@ with tab3:
             st.success("🎉 You've already locked in your picks for today! Come back tomorrow to see the results.")
         else:
             username = st.text_input("Enter your Username:", placeholder="e.g., PG_Hoops_Fan")
-
+            user_email = st.text_input("Email for daily slate & recap (optional):",
+                                       placeholder="e.g., hoopsfan@gmail.com")
             with st.form("daily_picks_form"):
                 user_selections = {}
                 if not df_today.empty:
@@ -356,6 +357,17 @@ with tab3:
                                     [today_str, username.strip(), game, pick, "", 0, top_scorer_guess])
 
                             user_picks_sheet.append_rows(rows_to_append)
+                            # --- SAVE SUBSCRIBER EMAIL (IF PROVIDED) ---
+                            if user_email.strip() != "" and "@" in user_email:
+                                try:
+                                    sub_sheet = spreadsheet.worksheet('Subscribers')
+                                    existing_subs = sub_sheet.get_all_records()
+                                    existing_emails = [str(row['Email']).strip().lower() for row in existing_subs]
+
+                                    if user_email.strip().lower() not in existing_emails:
+                                        sub_sheet.append_row([username.strip(), user_email.strip().lower()])
+                                except Exception:
+                                    pass  # Doesn't break pick submission if Subscribers tab has a hiccup
 
                             expire_date = datetime.datetime.now() + datetime.timedelta(days=1)
                             cookie_manager.set("submitted_today", "true", expires_at=expire_date)

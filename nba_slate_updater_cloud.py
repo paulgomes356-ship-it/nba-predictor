@@ -3,10 +3,14 @@ from google.oauth2.service_account import Credentials
 from gspread_dataframe import set_with_dataframe, get_as_dataframe
 import requests
 import io
-import os
 from datetime import date, timedelta
 import pandas as pd
 import time
+import unicodedata
+import smtplib
+import ssl
+import json
+from email.message import EmailMessage
 
 
 def get_nba_daily_slate():
@@ -18,11 +22,10 @@ def get_nba_daily_slate():
     today = date.today()
 
     # ---------------------------------------------------------
-    # 1. FETCH PAST 14 DAYS OF GAMES (FOR REST & HEAT CALCULATION)
+    # 1. FETCH PAST 8 DAYS OF GAMES (FOR REST & HEAT CALCULATION)
     # ---------------------------------------------------------
     print("Calculating team rest days and heat metrics...")
 
-    # FIX: range(0, 15) includes 'today' in UTC, catching late-night West Coast games!
     past_dates = [(today - timedelta(days=i)).isoformat() for i in range(0, 8)]
 
     try:
@@ -43,7 +46,6 @@ def get_nba_daily_slate():
                 home_score = row['home_team_score']
                 visitor_score = row['visitor_team_score']
 
-                # FIX: Only process games that have actually finished (score > 0) so we don't ruin rest days
                 if home_score > 0 or visitor_score > 0:
                     if home not in last_played or game_date > last_played[home]:
                         last_played[home] = game_date
@@ -255,18 +257,20 @@ def get_nba_daily_slate():
         print("Raw Data successfully pushed to cloud.")
 
         # --- BUILD GLOBAL RESULTS DICTIONARY ---
-        # We build this once and use it to flawlessly grade both the Ledger and the User Picks
         results_dict = {}
         for game in past_games:
             home_team = game['home_team']['full_name']
             visitor_team = game['visitor_team']['full_name']
-            home_pts = int(game.get('home_team_score', 0))
-            away_pts = int(game.get('visitor_team_score', 0))
+            home_pts = int(game.get('home_team_score') or 0)
+            away_pts = int(game.get('visitor_team_score') or 0)
+
+            # Lock the result to the specific date!
+            game_date_str = str(game['date'])[:10]
 
             if home_pts > 0 or away_pts > 0:
                 matchup = f"{home_team} vs {visitor_team}"
                 winner = home_team if home_pts > away_pts else visitor_team
-                results_dict[matchup] = winner
+                results_dict[(game_date_str, matchup)] = winner
 
         # --- 2. GRADE PAST LEDGER GAMES ---
         print("Grading Model Ledger...")
@@ -278,9 +282,14 @@ def get_nba_daily_slate():
             for index, row in df_ledger.iterrows():
                 if pd.isna(row['Actual Winner']) or str(row['Actual Winner']).strip() == "":
                     game_matchup = str(row['Game']).strip()
+                    raw_date = str(row['Date'])
 
-                    # Match purely by team names, completely bypassing Google Sheets date bugs
-                    actual_winner = results_dict.get(game_matchup)
+                    try:
+                        normalized_date = pd.to_datetime(raw_date).strftime('%Y-%m-%d')
+                    except:
+                        normalized_date = raw_date[:10]
+
+                    actual_winner = results_dict.get((normalized_date, game_matchup))
 
                     if actual_winner:
                         if str(actual_winner) in str(row['PG Projected Winner']):
@@ -298,129 +307,116 @@ def get_nba_daily_slate():
                 ledger_sheet.batch_update(updates)
                 time.sleep(3)
 
-                # --- 2b. GRADE COMMUNITY PICKS & CONTRARIAN BONUS ---
-                print("Grading community picks...")
-                user_picks_sheet = spreadsheet.worksheet('User_Picks')
-                df_users = get_as_dataframe(user_picks_sheet, evaluate_formulas=True).dropna(how='all')
+        # --- 2b. GRADE COMMUNITY PICKS & CONTRARIAN BONUS ---
+        print("Grading community picks...")
+        user_picks_sheet = spreadsheet.worksheet('User_Picks')
+        df_users = get_as_dataframe(user_picks_sheet, evaluate_formulas=True).dropna(how='all')
 
-                # NEW: Fetch the Answer Key for the daily prop (from Editor_Note cell C2)
-                # NEW: Fetch the Answer Key for the daily prop (from Editor_Note cell C2)
-                try:
-                    c2_value = spreadsheet.worksheet('Editor_Note').acell('C2').value
-                    if c2_value:  # Strictly check that the cell actually has text in it
-                        prop_answer_key = str(c2_value).strip().upper()
-                        valid_prop_answers = [ans.strip() for ans in prop_answer_key.split(',') if ans.strip()]
+        df_users.columns = df_users.columns.str.strip()
+
+        def clean_text(text):
+            if not text or pd.isna(text): return ""
+            text = str(text).replace("’", "'").replace("‘", "'").strip().upper()
+            return "".join(c for c in unicodedata.normalize('NFD', text) if unicodedata.category(c) != 'Mn')
+
+        try:
+            c2_value = spreadsheet.worksheet('Editor_Note').acell('C2').value
+            if c2_value:
+                prop_answer_key = clean_text(c2_value)
+                valid_prop_answers = [ans.strip() for ans in prop_answer_key.split(',') if ans.strip()]
+            else:
+                valid_prop_answers = []
+        except:
+            valid_prop_answers = []
+
+        if 'Result' not in df_users.columns:
+            df_users['Result'] = ""
+        if 'Points Earned' not in df_users.columns:
+            df_users['Points Earned'] = 0
+
+        if not df_users.empty:
+            ungraded_mask = df_users['Result'].astype(str).str.strip().isin(["", "PENDING", "nan", "None"])
+            ungraded_picks = df_users[ungraded_mask]
+
+            if not ungraded_picks.empty:
+                pick_counts = ungraded_picks.groupby(['Game', 'User Pick']).size()
+                total_game_picks = ungraded_picks.groupby('Game').size()
+
+                graded_prop_users = set()
+
+                for idx, row in ungraded_picks.iterrows():
+                    game_matchup = str(row['Game']).strip()
+                    user_pick = str(row['User Pick']).strip()
+                    username = str(row['Username']).strip()
+                    raw_date = str(row['Date'])
+
+                    try:
+                        normalized_date = pd.to_datetime(raw_date).strftime('%Y-%m-%d')
+                    except:
+                        normalized_date = raw_date[:10]
+
+                    prop_guess = clean_text(row.get('Top Scorer Guess', ''))
+
+                    # Match perfectly by BOTH Date and Teams
+                    actual_winner = results_dict.get((normalized_date, game_matchup))
+
+                    if actual_winner is None:
+                        result_str = "PENDING"
+                        points = 0
                     else:
-                        valid_prop_answers = []
-                except:
-                    valid_prop_answers = []  # Defaults to empty if the cell is missing
+                        is_correct = (actual_winner in user_pick)
+                        result_str = "WIN" if is_correct else "LOSS"
+                        points = 100 if is_correct else 0
 
-                if 'Result' not in df_users.columns:
-                    df_users['Result'] = ""
-                if 'Points Earned' not in df_users.columns:
-                    df_users['Points Earned'] = 0
+                        if is_correct:
+                            pct_picked = pick_counts.get((game_matchup, user_pick), 1) / total_game_picks.get(
+                                game_matchup, 1)
+                            if pct_picked < 0.30:
+                                points += 50
 
-                if not df_users.empty:
-                    results_dict = {}
-                    for game in past_games:
-                        home_team = game['home_team']['full_name']
-                        visitor_team = game['visitor_team']['full_name']
-                        home_pts = int(game.get('home_team_score', 0))
-                        away_pts = int(game.get('visitor_team_score', 0))
+                        if valid_prop_answers and (normalized_date, username) not in graded_prop_users:
+                            if prop_guess:
+                                if any(ans in prop_guess or prop_guess in ans for ans in valid_prop_answers):
+                                    points += 50
+                                graded_prop_users.add((normalized_date, username))
 
-                        if home_pts > 0 or away_pts > 0:
-                            matchup = f"{home_team} vs {visitor_team}"
-                            winner = home_team if home_pts > away_pts else visitor_team
-                            results_dict[matchup] = winner
+                    df_users.at[idx, 'Result'] = result_str
+                    df_users.at[idx, 'Points Earned'] = points
 
-                    ungraded_mask = df_users['Result'].astype(str).str.strip().isin(["", "PENDING", "nan", "None"])
-                    ungraded_picks = df_users[ungraded_mask]
+        # --- 2c. REBUILD THE GLOBAL LEADERBOARD ---
+        print("Rebuilding Leaderboard...")
+        if not df_users.empty:
+            user_picks_sheet.clear()
+            set_with_dataframe(user_picks_sheet, df_users.fillna(""))
+            time.sleep(3)
 
-                    if not ungraded_picks.empty:
-                        pick_counts = ungraded_picks.groupby(['Game', 'User Pick']).size()
-                        total_game_picks = ungraded_picks.groupby('Game').size()
+            leaderboard = df_users.groupby('Username').agg(
+                Total_Wins=('Result', lambda x: (x == 'WIN').sum()),
+                Total_Losses=('Result', lambda x: (x == 'LOSS').sum()),
+                Total_Points=('Points Earned', 'sum'),
+                Days_Played=('Date', 'nunique')
+            ).reset_index()
 
-                        # Tracker to ensure we only award the +50 Prop Bonus ONCE per user, per day
-                        graded_prop_users = set()
+            total_games = leaderboard['Total_Wins'] + leaderboard['Total_Losses']
+            leaderboard['Win Percentage'] = (leaderboard['Total_Wins'] / total_games * 100).fillna(0).round(1).astype(
+                str) + '%'
 
-                        for idx, row in ungraded_picks.iterrows():
-                            game_matchup = str(row['Game']).strip()
-                            user_pick = str(row['User Pick']).strip()
-                            username = str(row['Username']).strip()
-                            pick_date = str(row['Date'])[:10]
+            # Loyalty Bonus: +25 for every 5 days played
+            leaderboard['Loyalty_Bonus'] = (leaderboard['Days_Played'] // 5) * 25
+            leaderboard['Total_Points'] = leaderboard['Total_Points'] + leaderboard['Loyalty_Bonus']
 
-                            # STRIP AND CAPITALIZE THE USER'S GUESS
-                            prop_guess = str(row.get('Top Scorer Guess', '')).strip().upper()
+            leaderboard = leaderboard.sort_values(by='Total_Points', ascending=False)
+            leaderboard = leaderboard[['Username', 'Total_Wins', 'Total_Losses', 'Win Percentage', 'Total_Points']]
+            leaderboard.columns = ['Username', 'Total Wins', 'Total Losses', 'Win Percentage', 'Total Points']
 
-                            actual_winner = results_dict.get(game_matchup)
+            lb_sheet = spreadsheet.worksheet('Leaderboard')
+            lb_sheet.clear()
+            set_with_dataframe(lb_sheet, leaderboard)
+            time.sleep(3)
+            print("Leaderboard successfully pushed to cloud.")
+        else:
+            print("No user picks detected. Skipping overwrite to protect sheet data.")
 
-                            if actual_winner is None:
-                                result_str = "PENDING"
-                                points = 0
-                            else:
-                                is_correct = (actual_winner in user_pick)
-                                result_str = "WIN" if is_correct else "LOSS"
-                                points = 100 if is_correct else 0
-
-                                # 1. Contrarian Bonus (+50)
-                                if is_correct:
-                                    pct_picked = pick_counts.get((game_matchup, user_pick), 1) / total_game_picks.get(
-                                        game_matchup, 1)
-                                    if pct_picked < 0.30:
-                                        points += 50
-
-                                # 2. Prop Pick Bonus (+50)
-                                # Only evaluate if an answer key exists, AND we haven't graded this user today yet
-                                if valid_prop_answers and (pick_date, username) not in graded_prop_users:
-
-                                    # Check if their cleaned guess matches any of our cleaned answers
-                                    if prop_guess and any(
-                                            ans in prop_guess or prop_guess in ans for ans in valid_prop_answers):
-                                        points += 50
-
-                                    # Add them to the tracker so they don't get another 50 points on the next row!
-                                    graded_prop_users.add((pick_date, username))
-
-                            df_users.at[idx, 'Result'] = result_str
-                            df_users.at[idx, 'Points Earned'] = points
-
-                # --- 2c. REBUILD THE GLOBAL LEADERBOARD ---
-                print("Rebuilding Leaderboard...")
-                if not df_users.empty:
-                    user_picks_sheet.clear()
-                    set_with_dataframe(user_picks_sheet, df_users.fillna(""))
-                    time.sleep(3)
-
-                    # Aggregate stats per user AND count their unique days played
-                    leaderboard = df_users.groupby('Username').agg(
-                        Total_Wins=('Result', lambda x: (x == 'WIN').sum()),
-                        Total_Losses=('Result', lambda x: (x == 'LOSS').sum()),
-                        Total_Points=('Points Earned', 'sum'),
-                        Days_Played=('Date', 'nunique')  # This counts the exact number of days they submitted picks!
-                    ).reset_index()
-
-                    # Calculate Win Percentage
-                    total_games = leaderboard['Total_Wins'] + leaderboard['Total_Losses']
-                    leaderboard['Win Percentage'] = (leaderboard['Total_Wins'] / total_games * 100).fillna(0).round(
-                        1).astype(str) + '%'
-
-                    # THE LOYALTY BONUS: Apply 25 points for every 5 days played
-                    leaderboard['Loyalty_Bonus'] = (leaderboard['Days_Played'] // 5) * 25
-                    leaderboard['Total_Points'] = leaderboard['Total_Points'] + leaderboard['Loyalty_Bonus']
-
-                    # Clean up the dataframe for the Google Sheet
-                    leaderboard = leaderboard.sort_values(by='Total_Points', ascending=False)
-                    leaderboard = leaderboard[
-                        ['Username', 'Total_Wins', 'Total_Losses', 'Win Percentage', 'Total_Points']]
-                    leaderboard.columns = ['Username', 'Total Wins', 'Total Losses', 'Win Percentage', 'Total Points']
-
-                    lb_sheet = spreadsheet.worksheet('Leaderboard')
-                    lb_sheet.clear()
-                    set_with_dataframe(lb_sheet, leaderboard)
-                    time.sleep(3)
-                    print("Leaderboard successfully pushed to cloud.")
-                else:
-                    print("No user picks detected. Skipping overwrite to protect sheet data.")
 
         # --- 3. APPEND TODAY'S PREDICTIONS ---
         today_predictions = df_raw[['date', 'Game', 'Projected Winner']].copy()
@@ -437,6 +433,16 @@ def get_nba_daily_slate():
             ledger_sheet.append_rows(today_predictions.fillna("").values.tolist())
             time.sleep(3)
             print("Ledger successfully updated in the cloud.")
+
+            # Build a quick lookup of each user's current points and rank from the leaderboard
+            lb_lookup = {}
+            lb_records = spreadsheet.worksheet("Leaderboard").get_all_records()
+            for rank_idx, lb_row in enumerate(lb_records, start=1):
+                lb_lookup[str(lb_row['Username']).strip().lower()] = {
+                    "rank": rank_idx,
+                    "points": lb_row['Total Points'],
+                    "record": f"{lb_row['Total Wins']}-{lb_row['Total Losses']}"
+                }
 
     except Exception as e:
         print(f"Failed to fetch data: {e}")
