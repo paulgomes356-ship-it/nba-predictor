@@ -6,32 +6,29 @@ import json
 import pytz
 import datetime
 import extra_streamlit_components as stx
+import io
+import requests
 
-
-@st.cache_data(ttl=86400)  # Caches the data for 24 hours to prevent rate-limit bans
+@st.cache_data(ttl=86400)
 def get_top_scorers():
     try:
-        # The 2026-2027 season is labeled as 2027 in their URL system
         url = "https://www.basketball-reference.com/leagues/NBA_2027_per_game.html"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        }
+        resp = requests.get(url, headers=headers, timeout=15)
+        resp.raise_for_status()
 
-        # Read the first table on the webpage
-        df = pd.read_html(url)[0]
-
-        # Clean the data (remove repeated table headers)
+        df = pd.read_html(io.StringIO(resp.text))[0]
         df = df[df['Player'] != 'Player']
-
-        # Remove duplicate rows if a player gets traded (BBall-Ref lists them multiple times)
         df = df.drop_duplicates(subset='Player')
+        df['PTS'] = pd.to_numeric(df['PTS'], errors='coerce')
+        top_5 = df.dropna(subset=['PTS']).sort_values(by='PTS', ascending=False).head(5)
 
-        # Convert the Points column to actual numbers, sort highest to lowest, take the top 5
-        df['PTS'] = pd.to_numeric(df['PTS'])
-        top_5 = df.sort_values(by='PTS', ascending=False).head(5)
-
-        # Extract the names and combine them with commas
         return ", ".join(top_5['Player'].tolist())
-    except Exception as e:
-        # Safe backup list in case the site goes down or blocks the connection
+    except Exception:
         return "Giannis Antetokounmpo, Shai Gilgeous-Alexander, Luka Doncic, Nikola Jokic, Jayson Tatum"
+
 
 # --- Page Configuration ---
 st.set_page_config(page_title="PG's NBA Predictor", page_icon="🏀", layout="wide")
@@ -144,6 +141,11 @@ raw_data = fetch_sheet_data('Raw_Data')
 ledger_data = fetch_sheet_data('Model_Ledger')
 df_today = pd.DataFrame(raw_data) if raw_data else pd.DataFrame()
 df_ledger = pd.DataFrame(ledger_data) if ledger_data else pd.DataFrame()
+try:
+    nightly_news_data = spreadsheet.worksheet('Nightly_News').get_all_records()
+    df_nightly_news = pd.DataFrame(nightly_news_data) if nightly_news_data else pd.DataFrame()
+except Exception:
+    df_nightly_news = pd.DataFrame()
 
 # --- Create Navigation Tabs ---
 tab1, tab2, tab3 = st.tabs(["📊 Dashboard", "📈 Selected Stats", "🏆 Picks & Leaderboard"])
@@ -228,6 +230,14 @@ with tab1:
             st.markdown(f"**Editor's Note:** {editor_msg}")
             st.markdown(f"*{deadline_msg}*")
             st.divider()
+
+            st.subheader("🗞️ Nightly News")
+            if not df_nightly_news.empty:
+                for _, item in df_nightly_news.iterrows():
+                    st.markdown(f"**[{item['Category']}] {item['Headline']}** — {item['Details']}")
+            else:
+                st.caption(
+                    "No major milestones, 7+ game win streaks, or one-possession finishes logged from last night.")
 
 
 # ==========================================

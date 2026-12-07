@@ -432,6 +432,13 @@ def get_nba_daily_slate():
         time.sleep(3)
         print("Raw Data successfully pushed to cloud.")
 
+        # --- 1B. OVERWRITE NIGHTLY NEWS ---
+        news_sheet = spreadsheet.worksheet('Nightly_News')
+        news_sheet.clear()
+        set_with_dataframe(news_sheet, df_nightly_news)
+        time.sleep(3)
+        print("Nightly News successfully pushed to cloud.")
+
         # --- BUILD GLOBAL RESULTS DICTIONARY ---
         results_dict = {}
         for game in past_games:
