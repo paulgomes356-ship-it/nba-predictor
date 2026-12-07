@@ -23,7 +23,7 @@ def get_nba_daily_slate():
     today = date.today()
 
     # ---------------------------------------------------------
-    # 3B. BUILD NIGHTLY NEWS ITEMS (TEAM STREAKS, CLOSE GAMES, PLAYER MILESTONES)
+    # 3B. BUILD NIGHTLY NEWS ITEMS
     # ---------------------------------------------------------
     print("Building Nightly News...")
     nightly_news_rows = []
@@ -34,19 +34,48 @@ def get_nba_daily_slate():
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }
 
-    # Fetch a slightly wider game window (25 days) so 7+ game win streaks are accurate
+    # A) One-possession games from yesterday (decided by 1 to 3 points)
+    yesterday_games = []
+    try:
+        y_resp = requests.get(
+            url,
+            headers=headers,
+            params={"dates[]": [yesterday_str], "per_page": 100},
+            timeout=15
+        )
+        yesterday_games = y_resp.json().get("data", [])
+    except Exception as e:
+        print(f"Yesterday games fetch warning: {e}")
+
+    for g in yesterday_games:
+        home_full = g["home_team"]["full_name"]
+        away_full = g["visitor_team"]["full_name"]
+        home_pts = g.get("home_team_score")
+        away_pts = g.get("visitor_team_score")
+
+        if home_pts is not None and away_pts is not None and (home_pts > 0 or away_pts > 0):
+            margin = abs(int(home_pts) - int(away_pts))
+            if 0 < margin <= 3:
+                home_won = int(home_pts) > int(away_pts)
+                winner = home_full if home_won else away_full
+                loser = away_full if home_won else home_full
+                nightly_news_rows.append({
+                    "Category": "One-Possession Game",
+                    "Headline": f"{winner} edge {loser} by {margin}",
+                    "Details": f"Final ({yesterday_str}): {away_full} {away_pts}, {home_full} {home_pts}"
+                })
+
+    # B) Active 7+ game winning streaks (refreshes automatically as streak grows)
     streak_dates = [(today - timedelta(days=i)).isoformat() for i in range(1, 26)]
+    streak_games = []
     try:
         streak_resp = requests.get(url, headers=headers, params={"dates[]": streak_dates, "per_page": 100}, timeout=15)
         streak_games = streak_resp.json().get("data", [])
     except Exception as e:
-        print(f"Nightly News game fetch warning: {e}")
-        streak_games = []
+        print(f"Streak games fetch warning: {e}")
 
-    # A) One-possession games from yesterday (decided by 1 to 3 points)
     team_results_chronological = {}
     seen_game_ids = set()
-
     for g in streak_games:
         gid = g.get("id")
         if gid in seen_game_ids:
@@ -60,25 +89,9 @@ def get_nba_daily_slate():
         away_pts = g.get("visitor_team_score")
 
         if home_pts is not None and away_pts is not None and (home_pts > 0 or away_pts > 0):
-            # Track chronological results per team for win streaks
-            home_won = home_pts > away_pts
-            away_won = away_pts > home_pts
+            team_results_chronological.setdefault(home_full, []).append((g_date, int(home_pts) > int(away_pts)))
+            team_results_chronological.setdefault(away_full, []).append((g_date, int(away_pts) > int(home_pts)))
 
-            team_results_chronological.setdefault(home_full, []).append((g_date, home_won))
-            team_results_chronological.setdefault(away_full, []).append((g_date, away_won))
-
-            # Check yesterday's one-possession games
-            margin = abs(int(home_pts) - int(away_pts))
-            if g_date == yesterday_str and 0 < margin <= 3:
-                winner = home_full if home_won else away_full
-                loser = away_full if home_won else home_full
-                nightly_news_rows.append({
-                    "Category": "One-Possession Game",
-                    "Headline": f"{winner} edge {loser} by {margin}",
-                    "Details": f"Final ({yesterday_str}): {away_full} {away_pts}, {home_full} {home_pts}"
-                })
-
-    # B) Active 7+ game winning streaks (refreshes automatically as streak grows)
     for team_name, games_list in team_results_chronological.items():
         sorted_list = sorted(games_list, key=lambda x: x[0], reverse=True)
         active_streak = 0
@@ -87,7 +100,6 @@ def get_nba_daily_slate():
                 active_streak += 1
             else:
                 break
-
         if active_streak >= 7:
             nightly_news_rows.append({
                 "Category": "Win Streak",
@@ -96,14 +108,19 @@ def get_nba_daily_slate():
             })
 
     # C) Player milestones from yesterday's box scores (35+ pts, triple-doubles, +10 PPG over average)
+    box_links = []
+    season_ppg_map = {}
+
     try:
-        # 1. Load season PPG averages from Basketball-Reference
         per_game_html = requests.get(
             "https://www.basketball-reference.com/leagues/NBA_2027_per_game.html",
             headers=bball_headers,
             timeout=15
         ).text
-        pg_df = pd.read_html(io.StringIO(per_game_html))[0]
+        per_game_clean = per_game_html.replace("<!--", "").replace("-->", "")
+        pg_df = pd.read_html(io.StringIO(per_game_clean))[0]
+        if isinstance(pg_df.columns, pd.MultiIndex):
+            pg_df.columns = [str(c[-1]).strip() for c in pg_df.columns]
         pg_df = pg_df[pg_df["Player"] != "Player"].drop_duplicates(subset=["Player"])
         pg_df["PTS_avg"] = pd.to_numeric(pg_df["PTS"], errors="coerce")
         season_ppg_map = {
@@ -111,8 +128,10 @@ def get_nba_daily_slate():
             for _, r in pg_df.iterrows()
             if pd.notna(r["PTS_avg"])
         }
+    except Exception as e:
+        print(f"Season PPG fetch warning (continuing with 35+ pts & triple-doubles): {e}")
 
-        # 2. Fetch yesterday's box score links from Basketball-Reference
+    try:
         box_index_url = (
             f"https://www.basketball-reference.com/boxscores/"
             f"?month={yesterday.month}&day={yesterday.day}&year={yesterday.year}"
@@ -128,10 +147,16 @@ def get_nba_daily_slate():
         for box_url in box_links:
             try:
                 box_html = requests.get(box_url, headers=bball_headers, timeout=15).text
-                tables = pd.read_html(io.StringIO(box_html))
+                box_clean = box_html.replace("<!--", "").replace("-->", "")
+                tables = pd.read_html(io.StringIO(box_clean))
                 for tbl in tables:
-                    # Player basic box score tables have Player, PTS, TRB, AST
-                    cols = [str(c) for c in tbl.columns]
+                    if isinstance(tbl.columns, pd.MultiIndex):
+                        tbl.columns = [str(c[-1]).strip() for c in tbl.columns]
+                    else:
+                        tbl.columns = [str(c).strip() for c in tbl.columns]
+
+                    cols = list(tbl.columns)
+                    # Basic box score tables have MP, PTS, TRB, AST (while advanced tables do not have PTS)
                     if "Player" in cols and "PTS" in cols and "TRB" in cols and "AST" in cols:
                         player_rows = tbl[
                             ~tbl["Player"].astype(str).str.contains("Reserves|Team Totals|Player", case=False,
@@ -146,7 +171,6 @@ def get_nba_daily_slate():
                                 continue
                             pts, reb, ast = int(pts), int(reb or 0), int(ast or 0)
 
-                            # 35+ points
                             if pts >= 35:
                                 nightly_news_rows.append({
                                     "Category": "35+ Point Game",
@@ -154,7 +178,6 @@ def get_nba_daily_slate():
                                     "Details": f"{pts} PTS, {reb} REB, {ast} AST on {yesterday_str}"
                                 })
 
-                            # Triple-double
                             if pts >= 10 and reb >= 10 and ast >= 10:
                                 nightly_news_rows.append({
                                     "Category": "Triple-Double",
@@ -162,7 +185,6 @@ def get_nba_daily_slate():
                                     "Details": f"{pts} PTS, {reb} REB, {ast} AST on {yesterday_str}"
                                 })
 
-                            # 10+ points above season PPG
                             avg_pts = season_ppg_map.get(p_name.lower())
                             if avg_pts is not None and (pts - avg_pts) >= 10:
                                 diff = round(pts - avg_pts, 1)
@@ -171,12 +193,14 @@ def get_nba_daily_slate():
                                     "Headline": f"{p_name} (+{diff} over PPG)",
                                     "Details": f"Scored {pts} PTS vs {avg_pts:.1f} season PPG on {yesterday_str}"
                                 })
-                time.sleep(1.5)  # Be polite to Basketball-Reference to avoid 429 blocks
+                time.sleep(1.5)
             except Exception as inner_e:
                 print(f"Skipping box score {box_url}: {inner_e}")
-
     except Exception as e:
-        print(f"Nightly News player milestone warning: {e}")
+        print(f"Box score loop warning: {e}")
+
+    print(
+        f"Yesterday games found: {len(yesterday_games)} | Box links: {len(box_links)} | News rows: {len(nightly_news_rows)}")
 
     df_nightly_news = pd.DataFrame(
         nightly_news_rows,

@@ -7,7 +7,9 @@ import pytz
 import datetime
 import extra_streamlit_components as stx
 import io
+import re
 import requests
+
 
 @st.cache_data(ttl=86400)
 def get_top_scorers():
@@ -99,7 +101,7 @@ st.markdown("""
     .custom-table tr:nth-child(even) {
         background-color: #FDFDFD;
     }
-    
+
     /* 8. Subtle Dividers */
     hr {
         border-top: 1px solid #EBEBEB !important;
@@ -109,8 +111,6 @@ st.markdown("""
 
 <h1 class="main-title">🏀 HoopPix</h1>
 """, unsafe_allow_html=True)
-
-
 
 # --- Initialize Cookie Manager ---
 if "cookie_manager" not in st.session_state:
@@ -142,7 +142,7 @@ ledger_data = fetch_sheet_data('Model_Ledger')
 df_today = pd.DataFrame(raw_data) if raw_data else pd.DataFrame()
 df_ledger = pd.DataFrame(ledger_data) if ledger_data else pd.DataFrame()
 try:
-    nightly_news_data = spreadsheet.worksheet('Nightly_News').get_all_records()
+    nightly_news_data = fetch_sheet_data('Nightly_News')
     df_nightly_news = pd.DataFrame(nightly_news_data) if nightly_news_data else pd.DataFrame()
 except Exception:
     df_nightly_news = pd.DataFrame()
@@ -157,10 +157,10 @@ with tab1:
     st.subheader("Tonight's Slate & PG Projections")
     st.markdown("### 🏆 HoopPix Scoring System")
     st.info("""
-            - **+100 Points:** Correct Game Prediction
-            - **+50 Points (Contrarian Bonus):** Pick a winner that less than 30% of the community chose.
-            - **+50 Points (Prop Pick):** Correctly guess the night's top scorer.
-            - **+25 Points (Loyalty Bonus):** Awarded automatically for every 5 days you submit picks! 
+- **+100 Points:** Correct Game Prediction
+- **+50 Points (Contrarian Bonus):** Pick a winner that less than 30% of the community chose.
+- **+50 Points (Prop Pick):** Correctly guess the night's top scorer.
+- **+25 Points (Loyalty Bonus):** Awarded automatically for every 5 days you submit picks! 
             """)
 
     if not df_today.empty:
@@ -174,7 +174,6 @@ with tab1:
         df_dash['% Certainty'] = (50 + (margin / (margin + 100)) * 45).round(2).astype(str) + '%'
 
         st.markdown(df_dash.to_html(index=False, escape=False, classes="custom-table"), unsafe_allow_html=True)
-
 
         col1, col2 = st.columns(2)
 
@@ -207,38 +206,45 @@ with tab1:
                 with col2:
                     st.metric("Our Table's Record All Time", f"{all_time_wins}-{all_time_losses} ({all_time_pct}%)")
 
-            if not has_graded_games:
-                st.markdown("*Record will calculate after the first slate is graded tomorrow morning.*")
+        if not has_graded_games:
+            st.markdown("*Record will calculate after the first slate is graded tomorrow morning.*")
 
-                # 1. Fetch the messages from Google Sheets
-            editor_msg = "Welcome to the predictor! Check back tomorrow for updates."
-            deadline_msg = "PICK SUBMISSIONS WILL BE DUE BEFORE THE GAME STARTS"
+        # 1. Fetch the messages from Google Sheets
+        editor_msg = "Welcome to the predictor! Check back tomorrow for updates."
+        deadline_msg = "PICK SUBMISSIONS WILL BE DUE BEFORE THE GAME STARTS"
 
-            try:
-                # Row 1: Deadline info
-                base_deadline = spreadsheet.worksheet('Editor_Note').acell('A1').value
-                cutoff_time = spreadsheet.worksheet('Editor_Note').acell('B1').value
-                deadline_msg = f"{base_deadline} ({cutoff_time} EST)"
+        try:
+            # Row 1: Deadline info
+            base_deadline = spreadsheet.worksheet('Editor_Note').acell('A1').value
+            cutoff_time = spreadsheet.worksheet('Editor_Note').acell('B1').value
+            deadline_msg = f"{base_deadline} ({cutoff_time} EST)"
 
-                # Row 2: Editor's Note (No more overlapping text!)
-                editor_msg = spreadsheet.worksheet('Editor_Note').acell('A2').value
-            except:
-                pass
+            # Row 2: Editor's Note
+            editor_msg = spreadsheet.worksheet('Editor_Note').acell('A2').value
+        except Exception:
+            pass
 
-            # 2. Minimalist Text Layout (No more st.info boxes)
-            st.divider()  # Creates a clean 1px horizontal line
-            st.markdown(f"**Editor's Note:** {editor_msg}")
-            st.markdown(f"*{deadline_msg}*")
-            st.divider()
+        # 2. Clean text cards (no empty divider boxes)
+        st.markdown(f"**Editor's Note:** {editor_msg}")
+        st.markdown(f"*{deadline_msg}*")
 
+        # 3. Unified Nightly News Card (no brackets, no date)
+        with st.container():
             st.subheader("🗞️ Nightly News")
             if not df_nightly_news.empty:
                 for _, item in df_nightly_news.iterrows():
-                    st.markdown(f"**[{item['Category']}] {item['Headline']}** — {item['Details']}")
+                    category = str(item.get("Category", "")).strip()
+                    headline = str(item.get("Headline", "")).strip()
+                    details = str(item.get("Details", "")).strip()
+
+                    # Strip "(YYYY-MM-DD)" date from the details text
+                    clean_details = re.sub(r"\(\d{4}-\d{2}-\d{2}\)\s*", "", details).strip()
+                    label_prefix = f"{category}: " if category else ""
+
+                    st.markdown(f"**{label_prefix}{headline}** — {clean_details}")
             else:
                 st.caption(
                     "No major milestones, 7+ game win streaks, or one-possession finishes logged from last night.")
-
 
 # ==========================================
 # TAB 2: THE DEEP ANALYTICS
@@ -331,7 +337,7 @@ with tab3:
                         user_selections[game_name] = choice
 
                 # --- NEW PROP PICK CODE GOES HERE ---
-                st.divider() # Adds a clean line to separate the games from the prop bet
+                st.markdown("<hr>", unsafe_allow_html=True)
                 top_5_list = get_top_scorers()
                 st.markdown("### 🎯 Daily Prop Pick")
                 st.write(f"Who will score the most points tonight outside of: **{top_5_list}**?")
@@ -362,7 +368,6 @@ with tab3:
                         else:
                             rows_to_append = []
                             for game, pick in user_selections.items():
-                                # Added top_scorer_guess to the very end of this list!
                                 rows_to_append.append(
                                     [today_str, username.strip(), game, pick, "", 0, top_scorer_guess])
 
@@ -391,6 +396,7 @@ with tab3:
         leaderboard_data = fetch_sheet_data('Leaderboard')
         if leaderboard_data:
             df_leaderboard = pd.DataFrame(leaderboard_data)
-            st.markdown(df_leaderboard.to_html(index=False, escape=False, classes="custom-table"), unsafe_allow_html=True)
+            st.markdown(df_leaderboard.to_html(index=False, escape=False, classes="custom-table"),
+                        unsafe_allow_html=True)
         else:
             st.info("The leaderboard is currently empty.")
