@@ -148,7 +148,7 @@ except Exception:
     df_nightly_news = pd.DataFrame()
 
 # --- Create Navigation Tabs ---
-tab1, tab2, tab3 = st.tabs(["📊 Dashboard", "📈 Selected Stats", "🏆 Picks & Leaderboard"])
+tab1, tab2, tab3, tab4 = st.tabs(["📊 Dashboard", "📈 Selected Stats", "🗞️ Nightly News", "🏆 Picks & Leaderboard"])
 
 # ==========================================
 # TAB 1: THE EXCEL DASHBOARD CLONE
@@ -228,23 +228,6 @@ with tab1:
         st.markdown(f"**Editor's Note:** {editor_msg}")
         st.markdown(f"*{deadline_msg}*")
 
-        # 3. Unified Nightly News Card (no brackets, no date)
-        with st.container():
-            st.subheader("🗞️ Nightly News")
-            if not df_nightly_news.empty:
-                for _, item in df_nightly_news.iterrows():
-                    category = str(item.get("Category", "")).strip()
-                    headline = str(item.get("Headline", "")).strip()
-                    details = str(item.get("Details", "")).strip()
-
-                    # Strip "(YYYY-MM-DD)" date from the details text
-                    clean_details = re.sub(r"\(\d{4}-\d{2}-\d{2}\)\s*", "", details).strip()
-                    label_prefix = f"{category}: " if category else ""
-
-                    st.markdown(f"**{label_prefix}{headline}** — {clean_details}")
-            else:
-                st.caption(
-                    "No major milestones, 7+ game win streaks, or one-possession finishes logged from last night.")
 
 # ==========================================
 # TAB 2: THE DEEP ANALYTICS
@@ -286,10 +269,32 @@ with tab2:
     else:
         st.info("Awaiting today's data pipeline execution.")
 
+
+# ==========================================
+# TAB 3: NIGHTLY NEWS
+# ==========================================
+with tab3:
+    with st.container():
+        st.subheader("🗞️ Nightly News")
+        if not df_nightly_news.empty:
+            for _, item in df_nightly_news.iterrows():
+                category = str(item.get("Category", "")).strip()
+                headline = str(item.get("Headline", "")).strip()
+                details = str(item.get("Details", "")).strip()
+
+                clean_details = re.sub(r"\(\d{4}-\d{2}-\d{2}\)\s*", "", details).strip()
+                label_prefix = f"{category}: " if category else ""
+
+                st.markdown(f"**{label_prefix}{headline}** — {clean_details}")
+        else:
+            st.caption(
+                "No major milestones, 7+ game win streaks, or one-possession finishes logged from last night."
+            )
+
 # ==========================================
 # TAB 3: COMMUNITY PICKS & LEADERBOARD
 # ==========================================
-with tab3:
+with tab4:
     col_form, col_leaderboard = st.columns([1, 1])
 
     with col_form:
