@@ -11,6 +11,7 @@ import smtplib
 import ssl
 import json
 from email.message import EmailMessage
+from bs4 import BeautifulSoup
 
 
 def get_nba_daily_slate():
@@ -20,6 +21,167 @@ def get_nba_daily_slate():
     url = "https://api.balldontlie.io/v1/games"
     headers = {"Authorization": API_KEY}
     today = date.today()
+
+    # ---------------------------------------------------------
+    # 3B. BUILD NIGHTLY NEWS ITEMS (TEAM STREAKS, CLOSE GAMES, PLAYER MILESTONES)
+    # ---------------------------------------------------------
+    print("Building Nightly News...")
+    nightly_news_rows = []
+    yesterday = today - timedelta(days=1)
+    yesterday_str = yesterday.isoformat()
+
+    bball_headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    }
+
+    # Fetch a slightly wider game window (25 days) so 7+ game win streaks are accurate
+    streak_dates = [(today - timedelta(days=i)).isoformat() for i in range(1, 26)]
+    try:
+        streak_resp = requests.get(url, headers=headers, params={"dates[]": streak_dates, "per_page": 100}, timeout=15)
+        streak_games = streak_resp.json().get("data", [])
+    except Exception as e:
+        print(f"Nightly News game fetch warning: {e}")
+        streak_games = []
+
+    # A) One-possession games from yesterday (decided by 1 to 3 points)
+    team_results_chronological = {}
+    seen_game_ids = set()
+
+    for g in streak_games:
+        gid = g.get("id")
+        if gid in seen_game_ids:
+            continue
+        seen_game_ids.add(gid)
+
+        g_date = str(g.get("date", ""))[:10]
+        home_full = g["home_team"]["full_name"]
+        away_full = g["visitor_team"]["full_name"]
+        home_pts = g.get("home_team_score")
+        away_pts = g.get("visitor_team_score")
+
+        if home_pts is not None and away_pts is not None and (home_pts > 0 or away_pts > 0):
+            # Track chronological results per team for win streaks
+            home_won = home_pts > away_pts
+            away_won = away_pts > home_pts
+
+            team_results_chronological.setdefault(home_full, []).append((g_date, home_won))
+            team_results_chronological.setdefault(away_full, []).append((g_date, away_won))
+
+            # Check yesterday's one-possession games
+            margin = abs(int(home_pts) - int(away_pts))
+            if g_date == yesterday_str and 0 < margin <= 3:
+                winner = home_full if home_won else away_full
+                loser = away_full if home_won else home_full
+                nightly_news_rows.append({
+                    "Category": "One-Possession Game",
+                    "Headline": f"{winner} edge {loser} by {margin}",
+                    "Details": f"Final ({yesterday_str}): {away_full} {away_pts}, {home_full} {home_pts}"
+                })
+
+    # B) Active 7+ game winning streaks (refreshes automatically as streak grows)
+    for team_name, games_list in team_results_chronological.items():
+        sorted_list = sorted(games_list, key=lambda x: x[0], reverse=True)
+        active_streak = 0
+        for _, won in sorted_list:
+            if won:
+                active_streak += 1
+            else:
+                break
+
+        if active_streak >= 7:
+            nightly_news_rows.append({
+                "Category": "Win Streak",
+                "Headline": f"{active_streak}-Game Win Streak: {team_name}",
+                "Details": f"Current consecutive wins through {sorted_list[0][0]}"
+            })
+
+    # C) Player milestones from yesterday's box scores (35+ pts, triple-doubles, +10 PPG over average)
+    try:
+        # 1. Load season PPG averages from Basketball-Reference
+        per_game_html = requests.get(
+            "https://www.basketball-reference.com/leagues/NBA_2027_per_game.html",
+            headers=bball_headers,
+            timeout=15
+        ).text
+        pg_df = pd.read_html(io.StringIO(per_game_html))[0]
+        pg_df = pg_df[pg_df["Player"] != "Player"].drop_duplicates(subset=["Player"])
+        pg_df["PTS_avg"] = pd.to_numeric(pg_df["PTS"], errors="coerce")
+        season_ppg_map = {
+            str(r["Player"]).strip().lower(): float(r["PTS_avg"])
+            for _, r in pg_df.iterrows()
+            if pd.notna(r["PTS_avg"])
+        }
+
+        # 2. Fetch yesterday's box score links from Basketball-Reference
+        box_index_url = (
+            f"https://www.basketball-reference.com/boxscores/"
+            f"?month={yesterday.month}&day={yesterday.day}&year={yesterday.year}"
+        )
+        box_index_html = requests.get(box_index_url, headers=bball_headers, timeout=15).text
+        soup = BeautifulSoup(box_index_html, "html.parser")
+        box_links = sorted({
+            "https://www.basketball-reference.com" + a["href"]
+            for a in soup.find_all("a", href=True)
+            if a["href"].startswith("/boxscores/202") and a["href"].endswith(".html")
+        })
+
+        for box_url in box_links:
+            try:
+                box_html = requests.get(box_url, headers=bball_headers, timeout=15).text
+                tables = pd.read_html(io.StringIO(box_html))
+                for tbl in tables:
+                    # Player basic box score tables have Player, PTS, TRB, AST
+                    cols = [str(c) for c in tbl.columns]
+                    if "Player" in cols and "PTS" in cols and "TRB" in cols and "AST" in cols:
+                        player_rows = tbl[
+                            ~tbl["Player"].astype(str).str.contains("Reserves|Team Totals|Player", case=False,
+                                                                    na=False)]
+                        for _, prow in player_rows.iterrows():
+                            p_name = str(prow["Player"]).strip()
+                            pts = pd.to_numeric(prow.get("PTS"), errors="coerce")
+                            reb = pd.to_numeric(prow.get("TRB"), errors="coerce")
+                            ast = pd.to_numeric(prow.get("AST"), errors="coerce")
+
+                            if pd.isna(pts):
+                                continue
+                            pts, reb, ast = int(pts), int(reb or 0), int(ast or 0)
+
+                            # 35+ points
+                            if pts >= 35:
+                                nightly_news_rows.append({
+                                    "Category": "35+ Point Game",
+                                    "Headline": f"{p_name}: {pts} PTS",
+                                    "Details": f"{pts} PTS, {reb} REB, {ast} AST on {yesterday_str}"
+                                })
+
+                            # Triple-double
+                            if pts >= 10 and reb >= 10 and ast >= 10:
+                                nightly_news_rows.append({
+                                    "Category": "Triple-Double",
+                                    "Headline": f"Triple-Double: {p_name}",
+                                    "Details": f"{pts} PTS, {reb} REB, {ast} AST on {yesterday_str}"
+                                })
+
+                            # 10+ points above season PPG
+                            avg_pts = season_ppg_map.get(p_name.lower())
+                            if avg_pts is not None and (pts - avg_pts) >= 10:
+                                diff = round(pts - avg_pts, 1)
+                                nightly_news_rows.append({
+                                    "Category": "+10 Above PPG",
+                                    "Headline": f"{p_name} (+{diff} over PPG)",
+                                    "Details": f"Scored {pts} PTS vs {avg_pts:.1f} season PPG on {yesterday_str}"
+                                })
+                time.sleep(1.5)  # Be polite to Basketball-Reference to avoid 429 blocks
+            except Exception as inner_e:
+                print(f"Skipping box score {box_url}: {inner_e}")
+
+    except Exception as e:
+        print(f"Nightly News player milestone warning: {e}")
+
+    df_nightly_news = pd.DataFrame(
+        nightly_news_rows,
+        columns=["Category", "Headline", "Details"]
+    )
 
     # ---------------------------------------------------------
     # 1. FETCH PAST 8 DAYS OF GAMES (FOR REST & HEAT CALCULATION)
@@ -113,7 +275,17 @@ def get_nba_daily_slate():
                     "Bobby Portis", "Malcolm Brogdon", "Spencer Dinwiddie", "Clint Capela", "Harrison Barnes",
                     "Caleb Wilson", "Jalen Suggs", "RJ Barrett", "Luguentz Dort"]
 
-    star_impact_map = {player: 100 for i, player in enumerate(espn_top_100)}
+    def get_star_tier_impact(rank_index):
+        if rank_index < 10:  # Top 10 (MVP-caliber)
+            return 60
+        elif rank_index < 35:  # 11–35 (All-Stars)
+            return 35
+        elif rank_index < 70:  # 36–70 (High-level starters)
+            return 20
+        else:  # 71–100 (Key role players)
+            return 10
+
+    star_impact_map = {player: get_star_tier_impact(i) for i, player in enumerate(espn_top_100)}
 
     try:
         injury_html = requests.get("https://www.basketball-reference.com/friv/injuries.fcgi").text
@@ -213,10 +385,14 @@ def get_nba_daily_slate():
         df[['visitor_L3_wins', 'visitor_heat_emoji']] = df.apply(
             lambda row: pd.Series(get_heat_stats(row['visitor_team_nickname'])), axis=1)
 
-        df['home_pg_score'] = (df['home_win_ratio'] * 100) - df['home_injury_impact'] + (
-                    df['home_rest_days'] * 10) + 15 + (df['home_L3_wins'] * 10)
-        df['visitor_pg_score'] = (df['visitor_win_ratio'] * 100) - df['visitor_injury_impact'] + (
-                    df['visitor_rest_days'] * 10) + (df['visitor_L3_wins'] * 10)
+        # Cap rest bonus at 2 days (0 days = +0, 1 day = +8, 2+ days = +16)
+        home_rest_bonus = df['home_rest_days'].clip(lower=0, upper=2) * 8
+        visitor_rest_bonus = df['visitor_rest_days'].clip(lower=0, upper=2) * 8
+
+        df['home_pg_score'] = (df['home_win_ratio'] * 100) - df['home_injury_impact'] + home_rest_bonus + 15 + (
+                    df['home_L3_wins'] * 10)
+        df['visitor_pg_score'] = (df['visitor_win_ratio'] * 100) - df['visitor_injury_impact'] + visitor_rest_bonus + (
+                    df['visitor_L3_wins'] * 10)
 
         df['Game'] = df['home_team_name'] + " vs " + df['visitor_team_name']
         df['Projected Winner'] = df.apply(
@@ -443,6 +619,111 @@ def get_nba_daily_slate():
                     "points": lb_row['Total Points'],
                     "record": f"{lb_row['Total Wins']}-{lb_row['Total Losses']}"
                 }
+
+            # --- 4. SEND DAILY RECAP EMAILS ---
+            print("Sending daily emails to subscribers...")
+            try:
+                with open("email_config.json", "r") as f:
+                    email_creds = json.load(f)
+
+                sender_email = email_creds["sender_email"]
+                app_password = email_creds["app_password"]
+
+                # 1. Pull today's deadline from Editor_Note cell B1 and format to 12-hour time
+                deadline_display = "7:00 PM EST"
+                try:
+                    raw_cutoff = spreadsheet.worksheet("Editor_Note").acell("B1").value
+                    print(f"Raw B1 deadline value: {repr(raw_cutoff)}")
+                    if raw_cutoff and str(raw_cutoff).strip():
+                        parsed_time = pd.to_datetime(str(raw_cutoff).strip())
+                        deadline_display = f"{parsed_time.strftime('%I:%M %p').lstrip('0')} EST"
+                except Exception as e:
+                    print(f"Failed to parse B1 deadline ({repr(raw_cutoff)}): {e}")
+
+                # 2. Build yesterday's personal recap lookup from User_Picks
+                yesterday_str = (date.today() - timedelta(days=1)).isoformat()
+                yesterday_lookup = {}
+                picks_records = spreadsheet.worksheet("User_Picks").get_all_records()
+                if picks_records:
+                    df_picks_email = pd.DataFrame(picks_records)
+                    if 'Date' in df_picks_email.columns and 'Username' in df_picks_email.columns:
+                        df_picks_email['clean_date'] = pd.to_datetime(
+                            df_picks_email['Date'], errors='coerce'
+                        ).dt.strftime('%Y-%m-%d')
+                        df_yest = df_picks_email[df_picks_email['clean_date'] == yesterday_str]
+
+                        for uname, group in df_yest.groupby(df_yest['Username'].astype(str).str.strip().str.lower()):
+                            y_wins = (group['Result'].astype(str).str.strip().str.upper() == 'WIN').sum()
+                            y_losses = (group['Result'].astype(str).str.strip().str.upper() == 'LOSS').sum()
+                            y_pts = pd.to_numeric(group['Points Earned'], errors='coerce').fillna(0).sum()
+                            if y_wins + y_losses > 0:
+                                yesterday_lookup[uname] = {
+                                    "record": f"{y_wins}-{y_losses}",
+                                    "points": int(y_pts)
+                                }
+
+                # 3. Build overall standings lookup from Leaderboard
+                lb_lookup = {}
+                lb_records = spreadsheet.worksheet("Leaderboard").get_all_records()
+                for rank_idx, lb_row in enumerate(lb_records, start=1):
+                    lb_lookup[str(lb_row['Username']).strip().lower()] = {
+                        "rank": rank_idx,
+                        "points": lb_row['Total Points'],
+                        "record": f"{lb_row['Total Wins']}-{lb_row['Total Losses']}"
+                    }
+
+                # 4. Send emails to all subscribers
+                sub_sheet = spreadsheet.worksheet("Subscribers")
+                subscribers = sub_sheet.get_all_records()
+
+                context = ssl.create_default_context()
+                with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=context) as server:
+                    server.login(sender_email, app_password)
+
+                    for sub in subscribers:
+                        sub_name = str(sub.get("Username") or sub.get("Usernames") or "Hoops Fan").strip()
+                        sub_email = str(sub.get("Email", "")).strip()
+                        if not sub_email or "@" not in sub_email:
+                            continue
+
+                        uname_key = sub_name.lower()
+
+                        yest = yesterday_lookup.get(uname_key)
+                        if yest:
+                            recap_line = f"Last Night's Recap: {yest['record']} (+{yest['points']} pts)"
+                        else:
+                            recap_line = "Last Night's Recap: No picks submitted yesterday."
+
+                        stats = lb_lookup.get(uname_key)
+                        if stats:
+                            stats_line = f"Overall Standing: #{stats['rank']} | Record: {stats['record']} | Total Points: {stats['points']}"
+                        else:
+                            stats_line = "Make your picks today to get on the HoopPix leaderboard!"
+
+                        msg = EmailMessage()
+                        msg["Subject"] = f"🏀 HoopPix: Slate Live (Locks at {deadline_display})"
+                        msg["From"] = f"HoopPix Daily <{sender_email}>"
+                        msg["To"] = sub_email
+                        msg.set_content(
+                            f"Hey {sub_name},\n\n"
+                            f"Last night's games have been graded and today's NBA slate is live!\n\n"
+                            f"{recap_line}\n"
+                            f"{stats_line}\n"
+                            f"Today's Deadline: Picks lock at {deadline_display}\n\n"
+                            f"Lock in your picks before tip-off:\n"
+                            f"https://hooppix.streamlit.app/\n\n"
+                            f"— HoopPix\n"
+                            f"(Reply UNSUBSCRIBE anytime to stop receiving daily updates.)"
+                        )
+
+                        server.send_message(msg)
+                        time.sleep(1)
+
+                print(f"Successfully emailed {len(subscribers)} subscribers.")
+            except FileNotFoundError:
+                print("email_config.json not found. Skipping daily emails.")
+            except Exception as e:
+                print(f"Email sending error: {e}")
 
     except Exception as e:
         print(f"Failed to fetch data: {e}")

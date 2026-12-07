@@ -3,3 +3,5 @@ google-auth
 pandas
 extra-streamlit-components
 pytz
+beautifulsoup4
+lxml
